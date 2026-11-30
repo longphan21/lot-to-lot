@@ -97,7 +97,6 @@ def clean_lot_str(val) -> str:
     return s
 
 
-
 def build_report_filename(test_name: str, machine: str, reagent: str, display_date_str: str) -> str:
     """Đổi tên file: Tên XN - Tên máy - Loại hóa chất (nếu có) - Ngày đánh giá.docx"""
     def _clean(s: str) -> str:
@@ -1345,7 +1344,80 @@ def _make_empty_samples_df(n_rows: int) -> pd.DataFrame:
     })
 
 
-def render_stage2_workspace(active_setups: pd.DataFrame, is_mobile: bool = False):
+def _prepare_history_batches(hist_df: pd.DataFrame) -> pd.DataFrame:
+    """Chuẩn hóa bảng lịch sử thành 1 dòng/đợt đánh giá, kèm trạng thái Đạt tổng thể, sắp xếp mới nhất lên đầu."""
+    if hist_df is None or hist_df.empty:
+        return pd.DataFrame()
+    df = hist_df.copy()
+    df["_reagent_clean"] = df["reagent_name"].fillna("").astype(str).str.strip()
+    df.loc[df["_reagent_clean"].str.lower().isin(["nan", "none"]), "_reagent_clean"] = ""
+    df["_test_clean"] = df["test_name"].fillna("").astype(str).str.strip()
+    df["_mach_clean"] = df["machine"].fillna("").astype(str).str.strip()
+    df["_eval_dt"] = pd.to_datetime(df["eval_date"], errors="coerce")
+    df["_is_pass"] = df["status"].fillna("").astype(str).str.strip().str.upper() == "PASS"
+
+    batch_pass = df.groupby("created_at", sort=False)["_is_pass"].all()
+    batches = df.drop_duplicates(subset=["created_at"]).copy()
+    batches["_overall_pass"] = batches["created_at"].map(batch_pass).fillna(False)
+    batches = batches.sort_values(by=["_eval_dt", "created_at"], ascending=[False, False], na_position="last")
+    return batches
+
+
+def _get_saved_reagents_for_machine(hist_batches: pd.DataFrame, machine: str) -> list:
+    """Lấy danh sách các loại hóa chất thay thế đã từng nhập cho dòng máy đang chọn."""
+    if hist_batches.empty or not machine:
+        return []
+    m_key = str(machine).strip().lower()
+    sub = hist_batches[
+        (hist_batches["_mach_clean"].str.lower() == m_key) &
+        (hist_batches["_reagent_clean"] != "")
+    ]
+    seen = set()
+    result = []
+    for val in sub["_reagent_clean"].tolist():
+        k = val.lower()
+        if k not in seen:
+            seen.add(k)
+            result.append(val)
+    return result
+
+
+def _lookup_latest_lot(hist_batches: pd.DataFrame, test_name: str, machine: str, reagent_name: str) -> str:
+    """
+    Tra cứu số LOT hiện tại đang sử dụng (lot_new của đợt đánh giá gần nhất):
+    - Có loại hóa chất thay thế (Huyết học/HbA1c): tra theo (Dòng máy + Loại hóa chất).
+    - Không có loại hóa chất thay thế (Sinh hóa/Miễn dịch): tra theo (Xét nghiệm + Dòng máy) với reagent_name trống.
+    Ưu tiên đợt Đạt (PASS) gần nhất; nếu chưa có đợt Đạt nào thì lấy đợt gần nhất.
+    """
+    if hist_batches.empty or not machine:
+        return ""
+    m_key = str(machine).strip().lower()
+    r_key = str(reagent_name or "").strip().lower()
+
+    if r_key:
+        sub = hist_batches[
+            (hist_batches["_mach_clean"].str.lower() == m_key) &
+            (hist_batches["_reagent_clean"].str.lower() == r_key)
+        ]
+    else:
+        if not test_name:
+            return ""
+        t_key = str(test_name).strip().lower()
+        sub = hist_batches[
+            (hist_batches["_test_clean"].str.lower() == t_key) &
+            (hist_batches["_mach_clean"].str.lower() == m_key) &
+            (hist_batches["_reagent_clean"] == "")
+        ]
+
+    if sub.empty:
+        return ""
+
+    passed = sub[sub["_overall_pass"]]
+    chosen_row = passed.iloc[0] if not passed.empty else sub.iloc[0]
+    return clean_lot_str(chosen_row.get("lot_new", ""))
+
+
+def render_stage2_workspace(active_setups: pd.DataFrame, hist_df_master: pd.DataFrame, is_mobile: bool = False):
     if "_persist_l2l_samples" not in st.session_state:
         st.session_state["_persist_l2l_samples"] = {}
     if "_seed_l2l_samples" not in st.session_state:
@@ -1354,6 +1426,33 @@ def render_stage2_workspace(active_setups: pd.DataFrame, is_mobile: bool = False
         st.session_state["_l2l_row_ver"] = {}
     if "_l2l_clear_cnt" not in st.session_state:
         st.session_state["_l2l_clear_cnt"] = 0
+
+    hist_batches = _prepare_history_batches(hist_df_master)
+
+    def _sync_lot_fields(eval_test: str, eval_machine: str, reagent_choice: str, reagent_name: str, info_locked: bool):
+        cur_sig = (eval_test, eval_machine, reagent_choice, reagent_name)
+        if "_last_l2l_lookup_sig" not in st.session_state:
+            st.session_state["_last_l2l_lookup_sig"] = cur_sig
+            if "_persist_l2l_lot_old" not in st.session_state:
+                st.session_state["_persist_l2l_lot_old"] = ""
+            if "_persist_l2l_lot_new" not in st.session_state:
+                st.session_state["_persist_l2l_lot_new"] = ""
+            return
+
+        if not info_locked and cur_sig != st.session_state["_last_l2l_lookup_sig"]:
+            prev_t, prev_m, prev_rc, _prev_rn = st.session_state["_last_l2l_lookup_sig"]
+            auto_old_lot = _lookup_latest_lot(hist_batches, eval_test, eval_machine, reagent_name)
+            if reagent_choice == "__NEW__":
+                if prev_rc != "__NEW__" or prev_t != eval_test or prev_m != eval_machine:
+                    st.session_state["_persist_l2l_lot_old"] = auto_old_lot
+                    st.session_state["_persist_l2l_lot_new"] = ""
+                elif auto_old_lot:
+                    st.session_state["_persist_l2l_lot_old"] = auto_old_lot
+            else:
+                st.session_state["_persist_l2l_lot_old"] = auto_old_lot
+                if (prev_t, prev_m, prev_rc) != (eval_test, eval_machine, reagent_choice):
+                    st.session_state["_persist_l2l_lot_new"] = ""
+            st.session_state["_last_l2l_lookup_sig"] = cur_sig
 
     with st.container(border=True):
         info_locked = render_step_lock_header(
@@ -1364,24 +1463,42 @@ def render_stage2_workspace(active_setups: pd.DataFrame, is_mobile: bool = False
         )
 
         test_opts = active_setups["test_name"].unique().tolist()
+        test_select_opts = [""] + test_opts
+
+        def _fmt_test(x):
+            return "-- Chọn xét nghiệm --" if x == "" else x
+
+        def _fmt_mach(x):
+            return "-- Chọn dòng máy --" if x == "" else x
 
         if is_mobile:
             eval_test = persistent_selectbox(
                 st,
                 label="Chọn Xét nghiệm:",
-                options=test_opts,
+                options=test_select_opts,
                 persist_key="_persist_l2l_test",
-                default_value=test_opts[0],
+                default_value="",
+                format_func=_fmt_test,
                 disabled=info_locked,
             )
-            mach_opts = active_setups[active_setups["test_name"] == eval_test]["machine"].unique().tolist()
+            if eval_test:
+                mach_opts = active_setups[active_setups["test_name"] == eval_test]["machine"].unique().tolist()
+                mach_select_opts = mach_opts if len(mach_opts) == 1 else ([""] + mach_opts)
+                mach_default = mach_opts[0] if len(mach_opts) == 1 else ""
+                mach_persist_key = f"_persist_l2l_mach::{eval_test}"
+            else:
+                mach_select_opts = [""]
+                mach_default = ""
+                mach_persist_key = "_persist_l2l_mach::__empty__"
+
             eval_machine = persistent_selectbox(
                 st,
                 label="Dòng máy:",
-                options=mach_opts,
-                persist_key=f"_persist_l2l_mach::{eval_test}",
-                default_value=mach_opts[0],
-                disabled=info_locked,
+                options=mach_select_opts,
+                persist_key=mach_persist_key,
+                default_value=mach_default,
+                format_func=_fmt_mach,
+                disabled=info_locked or (not eval_test),
             )
             eval_date = persistent_date_input(
                 st,
@@ -1390,27 +1507,61 @@ def render_stage2_workspace(active_setups: pd.DataFrame, is_mobile: bool = False
                 default_value=date.today(),
                 disabled=info_locked,
             )
-            reagent_name = persistent_text_input(
+
+            prev_mach = st.session_state.get("_last_l2l_machine", "")
+            if not info_locked and eval_machine != prev_mach:
+                st.session_state["_persist_l2l_reagent_sel"] = ""
+                st.session_state["_persist_l2l_reagent_custom"] = ""
+            st.session_state["_last_l2l_machine"] = eval_machine
+
+            reagent_opts = _get_saved_reagents_for_machine(hist_batches, eval_machine)
+            reagent_select_opts = ([""] + reagent_opts + ["__NEW__"]) if eval_machine else [""]
+
+            def _fmt_reagent(x):
+                if x == "":
+                    return "-- Chọn hóa chất (Bỏ trống nếu Sinh hóa) --" if reagent_opts else "-- Không có (Bỏ trống nếu Sinh hóa) --"
+                if x == "__NEW__":
+                    return "➕ Nhập loại hóa chất mới..."
+                return x
+
+            reagent_choice = persistent_selectbox(
                 st,
                 label="Loại hóa chất thay thế (Huyết học/HbA1c):",
-                persist_key="_persist_l2l_reagent",
+                options=reagent_select_opts,
+                persist_key="_persist_l2l_reagent_sel",
                 default_value="",
-                placeholder="VD: CELL-DYN Diluent/Sheath... (Bỏ trống nếu Sinh hóa)",
-                disabled=info_locked,
+                format_func=_fmt_reagent,
+                disabled=info_locked or (not eval_machine),
             )
+            if reagent_choice == "__NEW__":
+                reagent_name = persistent_text_input(
+                    st,
+                    label="Nhập tên loại hóa chất mới:",
+                    persist_key="_persist_l2l_reagent_custom",
+                    default_value="",
+                    placeholder="VD: CELL-DYN Diluent/Sheath, Eluent 90A...",
+                    disabled=info_locked,
+                )
+            else:
+                reagent_name = reagent_choice
+
+            _sync_lot_fields(eval_test, eval_machine, reagent_choice, reagent_name, info_locked)
+
             mc1, mc2 = st.columns(2)
             lot_old = persistent_text_input(
                 mc1,
                 label="Số LOT cũ:",
                 persist_key="_persist_l2l_lot_old",
-                default_value="82273UD00",
+                default_value="",
+                placeholder="Tự động tra hoặc nhập tay...",
                 disabled=info_locked,
             )
             lot_new = persistent_text_input(
                 mc2,
                 label="Số LOT mới:",
                 persist_key="_persist_l2l_lot_new",
-                default_value="86280UD00",
+                default_value="",
+                placeholder="Nhập số LOT mới...",
                 disabled=info_locked,
             )
         else:
@@ -1418,19 +1569,30 @@ def render_stage2_workspace(active_setups: pd.DataFrame, is_mobile: bool = False
             eval_test = persistent_selectbox(
                 c1,
                 label="Chọn Xét nghiệm:",
-                options=test_opts,
+                options=test_select_opts,
                 persist_key="_persist_l2l_test",
-                default_value=test_opts[0],
+                default_value="",
+                format_func=_fmt_test,
                 disabled=info_locked,
             )
-            mach_opts = active_setups[active_setups["test_name"] == eval_test]["machine"].unique().tolist()
+            if eval_test:
+                mach_opts = active_setups[active_setups["test_name"] == eval_test]["machine"].unique().tolist()
+                mach_select_opts = mach_opts if len(mach_opts) == 1 else ([""] + mach_opts)
+                mach_default = mach_opts[0] if len(mach_opts) == 1 else ""
+                mach_persist_key = f"_persist_l2l_mach::{eval_test}"
+            else:
+                mach_select_opts = [""]
+                mach_default = ""
+                mach_persist_key = "_persist_l2l_mach::__empty__"
+
             eval_machine = persistent_selectbox(
                 c2,
                 label="Dòng máy:",
-                options=mach_opts,
-                persist_key=f"_persist_l2l_mach::{eval_test}",
-                default_value=mach_opts[0],
-                disabled=info_locked,
+                options=mach_select_opts,
+                persist_key=mach_persist_key,
+                default_value=mach_default,
+                format_func=_fmt_mach,
+                disabled=info_locked or (not eval_test),
             )
             eval_date = persistent_date_input(
                 c3,
@@ -1440,29 +1602,69 @@ def render_stage2_workspace(active_setups: pd.DataFrame, is_mobile: bool = False
                 disabled=info_locked,
             )
 
+            prev_mach = st.session_state.get("_last_l2l_machine", "")
+            if not info_locked and eval_machine != prev_mach:
+                st.session_state["_persist_l2l_reagent_sel"] = ""
+                st.session_state["_persist_l2l_reagent_custom"] = ""
+            st.session_state["_last_l2l_machine"] = eval_machine
+
+            reagent_opts = _get_saved_reagents_for_machine(hist_batches, eval_machine)
+            reagent_select_opts = ([""] + reagent_opts + ["__NEW__"]) if eval_machine else [""]
+
+            def _fmt_reagent(x):
+                if x == "":
+                    return "-- Chọn hóa chất (Bỏ trống nếu Sinh hóa) --" if reagent_opts else "-- Không có (Bỏ trống nếu Sinh hóa) --"
+                if x == "__NEW__":
+                    return "➕ Nhập loại hóa chất mới..."
+                return x
+
             c4, c5, c6 = st.columns([2, 1, 1])
-            reagent_name = persistent_text_input(
+            reagent_choice = persistent_selectbox(
                 c4,
                 label="Loại hóa chất thay thế (Huyết học/HbA1c):",
-                persist_key="_persist_l2l_reagent",
+                options=reagent_select_opts,
+                persist_key="_persist_l2l_reagent_sel",
                 default_value="",
-                placeholder="VD: CELL-DYN Diluent/Sheath... (Bỏ trống nếu là Sinh hóa)",
-                disabled=info_locked,
+                format_func=_fmt_reagent,
+                disabled=info_locked or (not eval_machine),
             )
+            if reagent_choice == "__NEW__":
+                reagent_name = persistent_text_input(
+                    c4,
+                    label="Nhập tên loại hóa chất mới:",
+                    persist_key="_persist_l2l_reagent_custom",
+                    default_value="",
+                    placeholder="VD: CELL-DYN Diluent/Sheath, Eluent 90A...",
+                    disabled=info_locked,
+                )
+            else:
+                reagent_name = reagent_choice
+
+            _sync_lot_fields(eval_test, eval_machine, reagent_choice, reagent_name, info_locked)
+
             lot_old = persistent_text_input(
                 c5,
                 label="Số LOT cũ:",
                 persist_key="_persist_l2l_lot_old",
-                default_value="82273UD00",
+                default_value="",
+                placeholder="Tự động tra hoặc nhập tay...",
                 disabled=info_locked,
             )
             lot_new = persistent_text_input(
                 c6,
                 label="Số LOT mới:",
                 persist_key="_persist_l2l_lot_new",
-                default_value="86280UD00",
+                default_value="",
+                placeholder="Nhập số LOT mới...",
                 disabled=info_locked,
             )
+
+        if not eval_test or not eval_machine:
+            st.info(
+                "Vui lòng chọn **Xét nghiệm** và **Dòng máy** ở trên để tra cứu số LOT đang dùng và hiển thị bảng nhập mẫu.",
+                icon=":material/info:",
+            )
+            return
 
         eval_machine_id = ""
         mach_df = active_setups[
@@ -2698,7 +2900,7 @@ if page == "1. Lot Evaluation":
     if active_setups.empty:
         st.warning("Chưa có cấu hình xét nghiệm nào. Vui lòng chọn mục **4. Parameter Setup** để thiết lập thông số ban đầu!", icon=":material/warning:")
     else:
-        render_stage2_workspace(active_setups, is_mobile=IS_MOBILE)
+        render_stage2_workspace(active_setups, hist_df_master, is_mobile=IS_MOBILE)
 
 elif page == "2. Evaluation History":
     render_page_banner(
