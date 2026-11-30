@@ -975,6 +975,33 @@ def inject_custom_css(is_mobile: bool = False):
             margin-top: 8px;
             margin-bottom: 6px;
         }}
+        /* Accordion tiêu đề tháng trong mục 2. Evaluation History */
+        div[class*="st-key-hist_month_btn_"] .stButton > button {{
+            justify-content: flex-start !important;
+            text-align: left !important;
+            padding: 7px 14px !important;
+            border-radius: 7px !important;
+            margin-top: 6px !important;
+            margin-bottom: 4px !important;
+        }}
+        div[class*="st-key-hist_month_btn_"] .stButton > button > div {{
+            justify-content: flex-start !important;
+            width: 100% !important;
+        }}
+        div[class*="st-key-hist_month_btn_"] .stButton > button[kind="secondary"] {{
+            background-color: #E6F4EA !important;
+            border: 1px solid #B9E2C2 !important;
+            border-left: 4px solid #2E7D32 !important;
+            color: #0A2540 !important;
+        }}
+        div[class*="st-key-hist_month_btn_"] .stButton > button[kind="secondary"]:hover {{
+            background-color: #D7F0DD !important;
+            border-color: #66BB6A !important;
+            border-left: 4px solid #1B5E20 !important;
+        }}
+        div[class*="st-key-hist_month_btn_"] .stButton > button[kind="primary"] {{
+            border-left: 4px solid #1B5E20 !important;
+        }}
         .history-meta-bar {{
             background-color: #FFFFFF;
             border: 1px solid #DCEEE0;
@@ -2013,11 +2040,47 @@ def render_history_workspace(hist_df_master: pd.DataFrame, all_setups: pd.DataFr
             else f"⏳ Đã bỏ dấu ký (CHƯA KÝ): {info_txt}"
         )
 
+    if "hist_expanded_month" not in st.session_state:
+        st.session_state["hist_expanded_month"] = None
+
+    def _toggle_hist_month(target_ym: str):
+        if st.session_state.get("hist_expanded_month") == target_ym:
+            st.session_state["hist_expanded_month"] = None
+        else:
+            st.session_state["hist_expanded_month"] = target_ym
+
     total_matched_groups = hist_df['created_at'].nunique()
     year_months = hist_df['YearMonth'].unique().tolist()
+    batch_summary = hist_df.drop_duplicates(subset=['created_at'])[['YearMonth', 'signed']]
 
     for ym in year_months:
-        render_html(f'<div class="month-header-banner">🗓️ Tháng {ym}</div>')
+        ym_b = batch_summary[batch_summary['YearMonth'] == ym]
+        ym_total = len(ym_b)
+        ym_signed = int(ym_b['signed'].sum())
+        ym_unsigned = ym_total - ym_signed
+
+        is_month_open = (st.session_state["hist_expanded_month"] == ym)
+        arrow_ic = "▾" if is_month_open else "▸"
+        safe_ym_key = re.sub(r"[^a-zA-Z0-9_]", "_", ym)
+
+        if is_mobile:
+            month_btn_label = f"{arrow_ic} 🗓️ Tháng {ym} • {ym_total} đợt (✍️ {ym_signed} | ⏳ {ym_unsigned})"
+        else:
+            month_btn_label = f"{arrow_ic}  🗓️ Tháng {ym}  —  {ym_total} đợt  (✍️ {ym_signed} đã ký  •  ⏳ {ym_unsigned} chưa ký)"
+
+        st.button(
+            month_btn_label,
+            key=f"hist_month_btn_{safe_ym_key}",
+            type="primary" if is_month_open else "secondary",
+            use_container_width=True,
+            on_click=_toggle_hist_month,
+            args=(ym,),
+        )
+
+        # Chỉ lọc và render dữ liệu của đúng tháng đang được click mở
+        if not is_month_open:
+            continue
+
         ym_df = hist_df[hist_df['YearMonth'] == ym]
         grouped_hist = ym_df.groupby('created_at', sort=False)
 
@@ -2073,16 +2136,16 @@ def render_history_workspace(hist_df_master: pd.DataFrame, all_setups: pd.DataFr
                         else '<span class="status-badge badge-unsigned">⏳ Chưa ký</span>'
                     )
                     render_html(f"""
-                    <div class="history-meta-bar">
-                        <div><strong>Ngày:</strong> <span class="date-pill">{display_date_str}</span></div>
-                        <div><strong>XN:</strong> {t_name} ({unit})</div>
-                        <div><strong>Máy:</strong> {mach} {f'({mach_id})' if mach_id else ''}</div>
-                        {reagent_meta}
-                        <div><strong>LOT:</strong> <span class="lot-pill">{l_old} ➔ {l_new}</span></div>
-                        <div>{overall_badge}</div>
-                        <div>{sign_badge}</div>
-                    </div>
-                    """)
+                        <div class="history-meta-bar">
+                            <div><strong>Ngày:</strong> <span class="date-pill">{display_date_str}</span></div>
+                            <div><strong>XN:</strong> {t_name} ({unit})</div>
+                            <div><strong>Máy:</strong> {mach} {f'({mach_id})' if mach_id else ''}</div>
+                            {reagent_meta}
+                            <div><strong>LOT:</strong> <span class="lot-pill">{l_old} ➔ {l_new}</span></div>
+                            <div>{overall_badge}</div>
+                            <div>{sign_badge}</div>
+                        </div>
+                        """)
 
                     if is_mobile:
                         for lv_name, lv_grp in group.groupby('level_name', sort=False):
@@ -2092,92 +2155,96 @@ def render_history_workspace(hist_df_master: pd.DataFrame, all_setups: pd.DataFr
                             for _, sr in lv_grp.iterrows():
                                 sid_clean = clean_lot_str(sr['sid'])
                                 sample_rows_html.append(f"""
-                                <div class="m-sample-row">
-                                    <span><b>{sid_clean}</b></span>
-                                    <span>{float(sr['val_old']):.3f} ➔ {float(sr['val_new']):.3f}</span>
-                                    <span>|d|: <b>{float(sr['diff_d']):.3f}</b></span>
+                                    <div class="m-sample-row">
+                                        <span><b>{sid_clean}</b></span>
+                                        <span>{float(sr['val_old']):.3f} ➔ {float(sr['val_new']):.3f}</span>
+                                        <span>|d|: <b>{float(sr['diff_d']):.3f}</b></span>
+                                    </div>
+                                    """)
+                            render_html(f"""
+                                <div class="m-card">
+                                    <div class="m-card-head">
+                                        <div class="m-card-title">🎯 {lv_name} — {float(lv_first['target_conc']):.3f} {unit}</div>
+                                        {lv_badge}
+                                    </div>
+                                    <div class="m-kpi-grid">
+                                        <div class="m-kpi-card">
+                                            <div class="m-kpi-lbl">TB |d|</div>
+                                            <div class="m-kpi-val">{float(lv_first['mean_d']):.3f}</div>
+                                        </div>
+                                        <div class="m-kpi-card">
+                                            <div class="m-kpi-lbl">TB |d| (%)</div>
+                                            <div class="m-kpi-val">{float(lv_first['mean_d_pct']):.3f}%</div>
+                                        </div>
+                                        <div class="m-kpi-card">
+                                            <div class="m-kpi-lbl">RL (%)</div>
+                                            <div class="m-kpi-val">{float(lv_first['rl_pct']):.3f}%</div>
+                                        </div>
+                                    </div>
+                                    {"".join(sample_rows_html)}
                                 </div>
                                 """)
-                            render_html(f"""
-                            <div class="m-card">
-                                <div class="m-card-head">
-                                    <div class="m-card-title">🎯 {lv_name} — {float(lv_first['target_conc']):.3f} {unit}</div>
-                                    {lv_badge}
-                                </div>
-                                <div class="m-kpi-grid">
-                                    <div class="m-kpi-card">
-                                        <div class="m-kpi-lbl">TB |d|</div>
-                                        <div class="m-kpi-val">{float(lv_first['mean_d']):.3f}</div>
-                                    </div>
-                                    <div class="m-kpi-card">
-                                        <div class="m-kpi-lbl">TB |d| (%)</div>
-                                        <div class="m-kpi-val">{float(lv_first['mean_d_pct']):.3f}%</div>
-                                    </div>
-                                    <div class="m-kpi-card">
-                                        <div class="m-kpi-lbl">RL (%)</div>
-                                        <div class="m-kpi-val">{float(lv_first['rl_pct']):.3f}%</div>
-                                    </div>
-                                </div>
-                                {"".join(sample_rows_html)}
-                            </div>
-                            """)
                     else:
                         rows_html = []
                         for _, r in group.iterrows():
                             badge_cell = format_status_badge_html(r['status'])
                             sid_clean = clean_lot_str(r['sid'])
                             rows_html.append(f"""
-                            <tr>
-                                <td class="text-left">{r['level_name']}</td>
-                                <td class="text-right">{float(r['target_conc']):.3f}</td>
-                                <td class="text-left">{sid_clean}</td>
-                                <td class="text-right">{float(r['val_old']):.3f}</td>
-                                <td class="text-right">{float(r['val_new']):.3f}</td>
-                                <td class="text-right">{float(r['diff_d']):.3f}</td>
-                                <td class="text-right">{float(r['mean_d']):.3f}</td>
-                                <td class="text-right">{float(r['mean_d_pct']):.3f}</td>
-                                <td class="text-right">{float(r['rl_pct']):.3f}</td>
-                                <td class="text-center">{badge_cell}</td>
-                            </tr>
-                            """)
+                                <tr>
+                                    <td class="text-left">{r['level_name']}</td>
+                                    <td class="text-right">{float(r['target_conc']):.3f}</td>
+                                    <td class="text-left">{sid_clean}</td>
+                                    <td class="text-right">{float(r['val_old']):.3f}</td>
+                                    <td class="text-right">{float(r['val_new']):.3f}</td>
+                                    <td class="text-right">{float(r['diff_d']):.3f}</td>
+                                    <td class="text-right">{float(r['mean_d']):.3f}</td>
+                                    <td class="text-right">{float(r['mean_d_pct']):.3f}</td>
+                                    <td class="text-right">{float(r['rl_pct']):.3f}</td>
+                                    <td class="text-center">{badge_cell}</td>
+                                </tr>
+                                """)
 
                         render_html(f"""
-                        <div class="lab-table-wrapper">
-                            <table class="lab-table">
-                                <thead>
-                                    <tr>
-                                        <th class="text-left">Mức (Level)</th>
-                                        <th class="text-right">Nồng độ đích</th>
-                                        <th class="text-left">Mã mẫu (SID)</th>
-                                        <th class="text-right">KQ LOT cũ</th>
-                                        <th class="text-right">KQ LOT mới</th>
-                                        <th class="text-right">Độ chệch |d|</th>
-                                        <th class="text-right">TB |d|</th>
-                                        <th class="text-right">TB |d| (%)</th>
-                                        <th class="text-right">Giới hạn RL (%)</th>
-                                        <th class="text-center">Kết quả</th>
-                                    </tr>
-                                </thead>
-                                <tbody>
-                                    {"".join(rows_html)}
-                                </tbody>
-                            </table>
-                        </div>
-                        """)
+                            <div class="lab-table-wrapper">
+                                <table class="lab-table">
+                                    <thead>
+                                        <tr>
+                                            <th class="text-left">Mức (Level)</th>
+                                            <th class="text-right">Nồng độ đích</th>
+                                            <th class="text-left">Mã mẫu (SID)</th>
+                                            <th class="text-right">KQ LOT cũ</th>
+                                            <th class="text-right">KQ LOT mới</th>
+                                            <th class="text-right">Độ chệch |d|</th>
+                                            <th class="text-right">TB |d|</th>
+                                            <th class="text-right">TB |d| (%)</th>
+                                            <th class="text-right">Giới hạn RL (%)</th>
+                                            <th class="text-center">Kết quả</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {"".join(rows_html)}
+                                    </tbody>
+                                </table>
+                            </div>
+                            """)
 
-                    setup_df = all_setups[(all_setups['test_name'] == t_name) & (all_setups['machine'] == mach)]
-                    docx_bytes_cached = get_cached_report_docx_bytes(
-                        e_date_str, t_name, unit, mach, mach_id, reagent, l_old, l_new, setup_df, group
-                    )
                     word_filename = build_report_filename(t_name, mach, reagent, display_date_str)
+
+                    def _load_docx_bytes(
+                            _d=e_date_str, _t=t_name, _u=unit, _m=mach, _mid=mach_id,
+                            _r=reagent, _lo=l_old, _ln=l_new, _grp=group
+                    ) -> bytes:
+                        setup_df = all_setups[(all_setups['test_name'] == _t) & (all_setups['machine'] == _m)]
+                        return get_cached_report_docx_bytes(_d, _t, _u, _m, _mid, _r, _lo, _ln, setup_df, _grp)
 
                     if is_mobile:
                         if st.button(
-                            ":material/description: Xuất file Word / Up Drive",
-                            key=f"btn_export_word_{created_at}",
-                            type="primary",
-                            use_container_width=True
+                                ":material/description: Xuất file Word / Up Drive",
+                                key=f"btn_export_word_{created_at}",
+                                type="primary",
+                                use_container_width=True
                         ):
+                            docx_bytes_cached = _load_docx_bytes()
                             if _dialog_decorator is not None:
                                 export_word_modal(docx_bytes_cached, word_filename, str(created_at))
                             else:
@@ -2187,9 +2254,10 @@ def render_history_workspace(hist_df_master: pd.DataFrame, all_setups: pd.DataFr
                         m_b1, m_b2 = st.columns(2)
                         with m_b1:
                             if f"pdf_ready_{created_at}" not in st.session_state:
-                                if st.button(":material/picture_as_pdf: Tạo PDF", key=f"create_pdf_{created_at}", use_container_width=True):
+                                if st.button(":material/picture_as_pdf: Tạo PDF", key=f"create_pdf_{created_at}",
+                                             use_container_width=True):
                                     with st.spinner("Đang vẽ PDF..."):
-                                        pdf_bytes = convert_docx_to_pdf_bytes(docx_bytes_cached)
+                                        pdf_bytes = convert_docx_to_pdf_bytes(_load_docx_bytes())
                                         if pdf_bytes:
                                             st.session_state[f"pdf_bytes_{created_at}"] = pdf_bytes
                                             st.session_state[f"pdf_ready_{created_at}"] = True
@@ -2216,7 +2284,8 @@ def render_history_workspace(hist_df_master: pd.DataFrame, all_setups: pd.DataFr
                                     use_container_width=True
                                 )
                         with m_b2:
-                            if st.button(":material/delete: Xóa đợt này", key=f"del_hist_{created_at}", use_container_width=True):
+                            if st.button(":material/delete: Xóa đợt này", key=f"del_hist_{created_at}",
+                                         use_container_width=True):
                                 if _dialog_decorator is not None:
                                     confirm_delete_eval_modal(created_at, t_name, display_date_str, l_old, l_new)
                                 else:
@@ -2227,10 +2296,11 @@ def render_history_workspace(hist_df_master: pd.DataFrame, all_setups: pd.DataFr
                         col_word, col_pdf, col_del = st.columns([1, 1, 1])
                         with col_word:
                             if st.button(
-                                ":material/description: Xuất file Word",
-                                key=f"btn_export_word_{created_at}",
-                                use_container_width=True
+                                    ":material/description: Xuất file Word",
+                                    key=f"btn_export_word_{created_at}",
+                                    use_container_width=True
                             ):
+                                docx_bytes_cached = _load_docx_bytes()
                                 if _dialog_decorator is not None:
                                     export_word_modal(docx_bytes_cached, word_filename, str(created_at))
                                 else:
@@ -2239,9 +2309,10 @@ def render_history_workspace(hist_df_master: pd.DataFrame, all_setups: pd.DataFr
 
                         with col_pdf:
                             if f"pdf_ready_{created_at}" not in st.session_state:
-                                if st.button(":material/picture_as_pdf: Tạo file PDF", key=f"create_pdf_{created_at}", use_container_width=True):
+                                if st.button(":material/picture_as_pdf: Tạo file PDF", key=f"create_pdf_{created_at}",
+                                             use_container_width=True):
                                     with st.spinner("Đang vẽ PDF..."):
-                                        pdf_bytes = convert_docx_to_pdf_bytes(docx_bytes_cached)
+                                        pdf_bytes = convert_docx_to_pdf_bytes(_load_docx_bytes())
                                         if pdf_bytes:
                                             st.session_state[f"pdf_bytes_{created_at}"] = pdf_bytes
                                             st.session_state[f"pdf_ready_{created_at}"] = True
@@ -2269,7 +2340,8 @@ def render_history_workspace(hist_df_master: pd.DataFrame, all_setups: pd.DataFr
                                 )
 
                         with col_del:
-                            if st.button(":material/delete: Xóa đợt này", key=f"del_hist_{created_at}", use_container_width=True):
+                            if st.button(":material/delete: Xóa đợt này", key=f"del_hist_{created_at}",
+                                         use_container_width=True):
                                 if _dialog_decorator is not None:
                                     confirm_delete_eval_modal(created_at, t_name, display_date_str, l_old, l_new)
                                 else:
